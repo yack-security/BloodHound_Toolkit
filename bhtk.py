@@ -1,230 +1,481 @@
-import lib.utils as utils
-import lib.queries as queries
-import lib.bh_utils as bh_utils
+#!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
-import lib.banner as banner
-import lib.config as config
+import json
 import sys
-import os
-import auth_flow
-import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 
-# bloodhound toolkit cli
-docker_compose_dir = config.load_env_variables()["docker_compose_dir"]
-neo4j_data_dir = f"{docker_compose_dir}/data/neo4j-data"
+from lib import banner, queries
+from lib.auth import AuthManager
+from lib.client import BloodHoundClient
+from lib.collections import CollectionManager
+from lib.compose import ComposeManager
+from lib.config import Settings, load_settings
+from lib.errors import ToolkitError
+from lib.operations import Operations
+from lib.queries import QueryManager
 
-# argparse
-parser = argparse.ArgumentParser(description="Bloodhound Toolkit CLI")
-parser.add_argument("--start-containers", "-start", action="store_true", help="Start docker compose containers")
-parser.add_argument("--stop-containers", "-stop", action="store_true", help="Stop docker compose containers")
-parser.add_argument("--restart-containers", "-rc", action="store_true", help="Restart docker compose containers")
-parser.add_argument("--docker-logs", "-dl", action="store_true", help="Show docker logs")
-parser.add_argument(
-    "--initial-config",
-    "-init",
-    action="store_true",
-    help="Initial configuration. Will retrieve initial password, change password, create api key and update .env",
+PRIMARY_ACTIONS = (
+    "start_containers",
+    "stop_containers",
+    "restart_containers",
+    "docker_logs",
+    "initial_config",
+    "change_password",
+    "list_databases",
+    "current_db",
+    "set_database",
+    "reset_workspace",
+    "clear_database",
+    "import_specterops_queries",
+    "import_custom_queries",
+    "import_custom_icons",
+    "delete_all_queries",
+    "retrieve_initial_password",
+    "create_api_key",
+    "verify_access",
+    "upload_collection",
+    "run_analysis",
+    "set_queries_public",
+    "status",
+    "export_queries",
 )
-parser.add_argument(
-    "--change-password",
-    "-cp",
-    action="store_true",
-    help="Change password. Set the BHE_NEW_PASSWORD in .env. To be used after initial configuration",
-)
-parser.add_argument("--list-databases", "-ldb", action="store_true", help="List databases")
-parser.add_argument("--current-db", "-db", action="store_true", help="Currently used database")
-parser.add_argument("--set-database", "-sdb", help="Change / set database to use")
-parser.add_argument("--clear-database", "-cdb", action="store_true", help="Clear database")
-parser.add_argument(
-    "--import-specterops-queries", "-isq", action="store_true", help="Import SpecterOps queries from github"
-)
-parser.add_argument("--import-custom-queries", "-icq", help="Import custom queries from file or url")
-parser.add_argument("--import-custom-icons", "-ici", help="Import custom node icons from file or url")
-parser.add_argument("--old", action="store_true", help="Convert legacy query format before importing (use with -icq)")
-parser.add_argument("--delete-all-queries", "-dq", action="store_true", help="Delete all custom queries")
-parser.add_argument("--retrieve-initial-password", "-rip", action="store_true", help="Retrieve initial password")
-parser.add_argument("--create-api-key", "-cak", action="store_true", help="Create API key")
-parser.add_argument(
-    "--update-api-key", "-uak", action="store_true", help="Update .env with API key (to be used with --create-api-key)"
-)
-parser.add_argument("--verify-access", "-va", action="store_true", help="Verify access to BloodHound")
-parser.add_argument("--upload-collection", "-uc", help="Specify a folder containing json data or a zip file")
-parser.add_argument("--run-analysis", "-ra", action="store_true", help="Run analysis on data")
-parser.add_argument("--no-banner", "-nb", action="store_true", help="Don't show banner")
-parser.add_argument("--set-queries-public", "-sqp", action="store_true", help="Set queries permissions to public")
-args = parser.parse_args()
-
-# if no arguments, print help
-if len(sys.argv) == 1:
-    parser.print_help()
-    sys.exit(1)
-
-# if no banner, don't show banner
-if args.no_banner:
-    banner.generate_banner = lambda: None
-else:
-    banner.generate_banner()
-
-# start the containers
-if args.start_containers:
-    utils.start_containers()
-
-# stop the containers
-if args.stop_containers:
-    utils.stop_containers()
-
-# restart the containers
-if args.restart_containers:
-    utils.restart_containers()
-
-# show docker logs
-if args.docker_logs:
-    utils.show_docker_logs()
-
-# verify access to BloodHound
-if args.verify_access:
-    if bh_utils.verify_access():
-        print("Access to BloodHound verified")
-    else:
-        print("Access to BloodHound failed")
-
-# list the databases
-if args.list_databases:
-    neo4j_databases = utils.list_neo4j_databases(neo4j_data_dir)
-    print(neo4j_databases)
 
 
-# get the current database
-if args.current_db:
-    current_db = utils.get_current_db()
-    print(f"Currently used database: {current_db}")
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="BloodHound Toolkit CLI")
+    parser.add_argument(
+        "--start-containers",
+        "-start",
+        action="store_true",
+        help="Start the Compose stack",
+    )
+    parser.add_argument(
+        "--stop-containers", "-stop", action="store_true", help="Stop the Compose stack"
+    )
+    parser.add_argument(
+        "--restart-containers",
+        "-rc",
+        action="store_true",
+        help="Restart the existing stack",
+    )
+    parser.add_argument(
+        "--docker-logs", "-dl", action="store_true", help="Follow Compose logs"
+    )
+    parser.add_argument(
+        "--initial-config",
+        "-init",
+        action="store_true",
+        help="Initialize or recover credentials",
+    )
+    parser.add_argument(
+        "--change-password",
+        "-cp",
+        action="store_true",
+        help="Change the configured password",
+    )
+    parser.add_argument(
+        "--list-databases",
+        "-ldb",
+        action="store_true",
+        help="List active-store Neo4j databases",
+    )
+    parser.add_argument(
+        "--current-db",
+        "-db",
+        action="store_true",
+        help="Show the selected Neo4j database",
+    )
+    parser.add_argument(
+        "--set-database",
+        "-sdb",
+        metavar="NAME",
+        help="Select or create an isolated BloodHound database workspace",
+    )
+    parser.add_argument(
+        "--reset-workspace",
+        action="store_true",
+        help="Delete and reinitialize the selected workspace",
+    )
+    parser.add_argument(
+        "--clear-database",
+        "-cdb",
+        action="store_true",
+        help="Clear collected graph and histories",
+    )
+    parser.add_argument(
+        "--import-specterops-queries",
+        "-isq",
+        action="store_true",
+        help="Import SpecterOps queries",
+    )
+    parser.add_argument(
+        "--import-custom-queries",
+        "-icq",
+        metavar="FILE_OR_URL",
+        help="Import query JSON or ZIP",
+    )
+    parser.add_argument(
+        "--import-custom-icons",
+        "-ici",
+        metavar="FILE_OR_URL",
+        help="Synchronize custom node icons",
+    )
+    parser.add_argument(
+        "--old", action="store_true", help="Convert legacy query input used with -icq"
+    )
+    parser.add_argument(
+        "--delete-all-queries",
+        "-dq",
+        action="store_true",
+        help="Delete all saved queries",
+    )
+    parser.add_argument(
+        "--retrieve-initial-password",
+        "-rip",
+        action="store_true",
+        help="Read the newest initial password",
+    )
+    parser.add_argument(
+        "--create-api-key", "-cak", action="store_true", help="Create an API key"
+    )
+    parser.add_argument(
+        "--update-api-key",
+        "-uak",
+        action="store_true",
+        help="Store the key created by -cak",
+    )
+    parser.add_argument(
+        "--verify-access", "-va", action="store_true", help="Verify signed API access"
+    )
+    parser.add_argument(
+        "--upload-collection",
+        "-uc",
+        metavar="PATH",
+        help="Upload JSON, ZIP, or a directory",
+    )
+    parser.add_argument(
+        "--run-analysis", "-ra", action="store_true", help="Start analysis"
+    )
+    parser.add_argument(
+        "--set-queries-public",
+        "-sqp",
+        action="store_true",
+        help="Make every saved query public",
+    )
+    parser.add_argument(
+        "--status", action="store_true", help="Show stack and API health"
+    )
+    parser.add_argument(
+        "--export-queries", metavar="OUTPUT.zip", help="Export saved queries"
+    )
+    parser.add_argument(
+        "--query-scope",
+        choices=("owned", "all", "public", "shared"),
+        help="Export scope",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm a destructive operation non-interactively",
+    )
+    parser.add_argument(
+        "--proxy",
+        metavar="URL",
+        help="Use an HTTP(S) proxy for this command",
+    )
+    parser.add_argument(
+        "--no-banner", "-nb", action="store_true", help="Do not show the banner"
+    )
+    return parser
 
 
-# set the current database
-if args.set_database:
-    NEED_RESTART = False
-    # check if bloodhound is up
-    if utils.check_is_up():
-        NEED_RESTART = True
-        print("BH is running, stopping it...")
-        utils.stop_containers()
+def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str:
+    selected = [name for name in PRIMARY_ACTIONS if bool(getattr(args, name))]
+    if not selected:
+        parser.print_help()
+        raise ToolkitError("Select one action")
+    if len(selected) > 1:
+        parser.error("Select exactly one primary action")
+    if args.old and not args.import_custom_queries:
+        parser.error("--old requires --import-custom-queries")
+    if args.update_api_key and not args.create_api_key:
+        parser.error("--update-api-key requires --create-api-key")
+    if args.yes and not (
+        args.clear_database or args.delete_all_queries or args.reset_workspace
+    ):
+        parser.error(
+            "--yes is only valid with --clear-database, --delete-all-queries, "
+            "or --reset-workspace"
+        )
+    if args.query_scope and not args.export_queries:
+        parser.error("--query-scope requires --export-queries")
+    return selected[0]
 
-    new_db = args.set_database
-    current_db = utils.get_current_db()
-    if current_db == new_db:
-        print(f"Database already set to: {new_db}")
-    else:
-        utils.set_current_db(new_db)
 
-    # if we need to restart, start the containers
-    if NEED_RESTART:
-        print("Starting containers...")
-        utils.start_containers()
-        # wait for 10 seconds
-        time.sleep(10)
+def confirm(message: str, assume_yes: bool) -> None:
+    if assume_yes:
+        return
+    if not sys.stdin.isatty():
+        raise ToolkitError(f"{message}; rerun with --yes")
+    if input(f"{message}. Type 'yes' to continue: ").strip().lower() != "yes":
+        raise ToolkitError("Operation cancelled")
 
-        # clear the inject / upload history
-        if bh_utils.verify_access():
-            utils.clear_inject_history()
-    print(f"Database set to: {new_db}")
 
-# retrieve initial password
-if args.retrieve_initial_password:
-    initial_password = utils.retrieve_initial_password()
-    print(f"Initial password: {initial_password}")
+def print_summary(label: str, summary) -> None:
+    print(
+        f"{label}: created={summary.created}, updated={summary.updated}, "
+        f"deleted={summary.deleted}, "
+        f"skipped={summary.skipped}, failed={summary.failed}"
+    )
+    if not summary.successful:
+        raise ToolkitError(f"{label} completed with failures")
 
-# change password
-if args.change_password:
-    new_password = utils.change_password_api()
-    if new_password != "Failed to change password":
-        config.update_env_variables("BHE_PASSWORD", new_password)
-        config.update_env_variables("BHE_NEW_PASSWORD", "none")
-        config.update_env_variables("MUST_CHANGE_PASSWORD", "no")
-        print(f"Password changed to: {new_password}")
-    else:
-        print("Failed to change password")
 
-# create api key
-if args.create_api_key:
-    api_key = utils.create_api_key()
-    data = {
-        "id": api_key["id"],
-        "key": api_key["key"],
-        "name": api_key["name"],
-    }
-    print(f"API key created:\n{data}")
+@dataclass(frozen=True)
+class CommandContext:
+    args: argparse.Namespace
+    settings: Settings
+    compose: ComposeManager
+    client: BloodHoundClient
+    auth: AuthManager
+    operations: Operations
+    query_manager: QueryManager
 
-    # update .env with API key
-    if args.update_api_key:
-        utils.update_env_api_key(api_key)
-        print("API key updated in .env")
+    @classmethod
+    def build(cls, args: argparse.Namespace):
+        settings = load_settings()
+        if args.proxy:
+            settings = replace(settings, proxy_url=args.proxy)
+        compose = ComposeManager(settings)
+        client = BloodHoundClient(settings)
+        return cls(
+            args=args,
+            settings=settings,
+            compose=compose,
+            client=client,
+            auth=AuthManager(settings, client, compose),
+            operations=Operations(client, compose),
+            query_manager=QueryManager(client),
+        )
 
-# initial configuration
-if args.initial_config:
-    # run the auth flow
-    auth_flow.authenticate()
-    print("Initial configuration complete")
 
-# import specterops queries
-if args.import_specterops_queries:
-    specterops_queries = queries.load_specterops_queries()
-    queries.import_queries(specterops_queries)
-    print("SpecterOps queries imported")
+def handle_start(context: CommandContext) -> None:
+    context.compose.start(pull=True)
+    print("BloodHound stack is ready")
 
-# import custom queries
-if args.import_custom_queries:
+
+def handle_stop(context: CommandContext) -> None:
+    context.compose.stop()
+    print("BloodHound stack stopped")
+
+
+def handle_restart(context: CommandContext) -> None:
+    context.compose.restart()
+    print("BloodHound stack restarted and ready")
+
+
+def handle_logs(context: CommandContext) -> None:
+    context.compose.logs()
+
+
+def handle_init(context: CommandContext) -> None:
+    credentials = context.auth.authenticate()
+    print(f"Initial configuration verified (token {credentials.token_id})")
+
+
+def handle_change_password(context: CommandContext) -> None:
+    password = context.auth.change_password()
+    print(f"Password changed, verified, and stored: {password}")
+
+
+def handle_list_databases(context: CommandContext) -> None:
+    for database in context.compose.list_databases():
+        marker = "*" if database == context.settings.neo4j_database_name else " "
+        print(f"{marker} {database}")
+
+
+def handle_current_database(context: CommandContext) -> None:
+    print(context.settings.neo4j_database_name)
+
+
+def handle_set_database(context: CommandContext) -> None:
+    result = context.compose.switch_database(context.args.set_database)
+    if not result.changed:
+        print(f"BloodHound workspace already selected: {result.selected}")
+        return
+    state = (
+        "services recreated" if result.services_recreated else "applies on next start"
+    )
+    print(
+        f"BloodHound workspace changed from {result.previous} to {result.selected} "
+        f"({state}; PostgreSQL: {result.selected_postgres})"
+    )
+
+
+def handle_reset_workspace(context: CommandContext) -> None:
+    workspace = context.settings.neo4j_database_name
+    postgres_mount = context.compose.workspace_reset_target()
+    confirm(
+        f"Permanently reset workspace {workspace!r}: delete every graph node and "
+        f"all PostgreSQL application state at {postgres_mount} without a backup",
+        context.args.yes,
+    )
+    result = context.compose.reset_workspace(on_progress=print)
+
+    refreshed_settings = load_settings(context.settings.env_path)
+    if context.args.proxy:
+        refreshed_settings = replace(refreshed_settings, proxy_url=context.args.proxy)
+    refreshed_compose = ComposeManager(refreshed_settings)
+    refreshed_client = BloodHoundClient(refreshed_settings)
     try:
-        custom_queries = queries.load_custom_queries(args.import_custom_queries)
-    except ValueError as exc:
-        print(exc)
-        sys.exit(1)
+        credentials = AuthManager(
+            refreshed_settings,
+            refreshed_client,
+            refreshed_compose,
+        ).authenticate()
+    except ToolkitError as exc:
+        raise ToolkitError(
+            f"Workspace {workspace!r} was reset, but initialization failed: "
+            f"{exc}. Keep the current containers and run -init to resume"
+        ) from exc
 
-    # Convert legacy format if --old flag is present
-    if args.old:
-        # Handle Azure queries structure (object with 'queries' key)
-        if isinstance(custom_queries, dict) and "queries" in custom_queries:
-            queries_list = custom_queries["queries"]
-        else:
-            queries_list = custom_queries
+    print(
+        f"Workspace {result.workspace!r} reset and initialized "
+        f"(deleted {result.deleted_nodes} graph nodes; token "
+        f"{credentials.token_id})"
+    )
+    print("Reimport collection data with -uc PATH")
 
-        custom_queries = queries.convert_legacy_queries(queries_list)
-        print("Legacy queries converted")
 
-    queries.import_queries(custom_queries)
-    print("Custom queries imported")
+def handle_clear_database(context: CommandContext) -> None:
+    confirm(
+        "Delete all collected graph data and ingest/data-quality history",
+        context.args.yes,
+    )
+    context.operations.clear_collected_data(on_progress=print)
+    print("Collected BloodHound data cleared")
 
-# import custom node icons
-if args.import_custom_icons:
+
+def handle_specterops_queries(context: CommandContext) -> None:
+    summary = context.query_manager.import_queries(queries.load_specterops_queries())
+    print_summary("SpecterOps query import", summary)
+
+
+def handle_custom_queries(context: CommandContext) -> None:
+    payload = queries.load_custom_queries(context.args.import_custom_queries)
+    summary = context.query_manager.import_queries(payload, legacy=context.args.old)
+    print_summary("Custom query import", summary)
+
+
+def handle_custom_icons(context: CommandContext) -> None:
+    payload = queries.load_custom_icons(context.args.import_custom_icons)
+    print_summary("Custom icon sync", context.query_manager.import_icons(payload))
+
+
+def handle_delete_queries(context: CommandContext) -> None:
+    confirm("Delete every saved query", context.args.yes)
+    print_summary("Saved query deletion", context.query_manager.delete_all())
+
+
+def handle_initial_password(context: CommandContext) -> None:
+    print(context.compose.retrieve_initial_password())
+
+
+def handle_create_key(context: CommandContext) -> None:
+    token = context.auth.create_api_key()
+    if context.args.update_api_key:
+        context.auth.persist_token(token)
+        print(f"API key {token.id} created, verified, and stored")
+        return
+    print(json.dumps({"id": token.id, "key": token.key, "name": token.name}, indent=2))
+
+
+def handle_verify(context: CommandContext) -> None:
+    if not context.operations.verify_access():
+        raise ToolkitError("Signed API access failed")
+    print("Signed API access verified")
+
+
+def handle_upload(context: CommandContext) -> None:
+    job = CollectionManager(context.client).upload(
+        context.args.upload_collection, on_progress=print
+    )
+    print(f"Collection upload completed (job {job.get('id')})")
+
+
+def handle_analysis(context: CommandContext) -> None:
+    context.operations.run_analysis()
+    print("Analysis started")
+
+
+def handle_public_queries(context: CommandContext) -> None:
+    print_summary("Saved query sharing", context.query_manager.set_all_public())
+
+
+def handle_status(context: CommandContext) -> None:
+    status, healthy = context.operations.status()
+    print(json.dumps(status, indent=2, default=str))
+    if not healthy:
+        raise ToolkitError("BloodHound status is unhealthy")
+
+
+def handle_export_queries(context: CommandContext) -> None:
+    output = context.query_manager.export_queries(
+        context.args.export_queries, context.args.query_scope or "owned"
+    )
+    print(f"Saved queries exported to {output}")
+
+
+HANDLERS: dict[str, Callable[[CommandContext], None]] = {
+    "start_containers": handle_start,
+    "stop_containers": handle_stop,
+    "restart_containers": handle_restart,
+    "docker_logs": handle_logs,
+    "initial_config": handle_init,
+    "change_password": handle_change_password,
+    "list_databases": handle_list_databases,
+    "current_db": handle_current_database,
+    "set_database": handle_set_database,
+    "reset_workspace": handle_reset_workspace,
+    "clear_database": handle_clear_database,
+    "import_specterops_queries": handle_specterops_queries,
+    "import_custom_queries": handle_custom_queries,
+    "import_custom_icons": handle_custom_icons,
+    "delete_all_queries": handle_delete_queries,
+    "retrieve_initial_password": handle_initial_password,
+    "create_api_key": handle_create_key,
+    "verify_access": handle_verify,
+    "upload_collection": handle_upload,
+    "run_analysis": handle_analysis,
+    "set_queries_public": handle_public_queries,
+    "status": handle_status,
+    "export_queries": handle_export_queries,
+}
+
+
+def run_action(action: str, args: argparse.Namespace) -> int:
+    HANDLERS[action](CommandContext.build(args))
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
     try:
-        custom_icons = queries.load_custom_icons(args.import_custom_icons)
-    except ValueError as exc:
-        print(exc)
-        sys.exit(1)
+        args = parser.parse_args(argv)
+        action = validate_args(parser, args)
+        if not args.no_banner:
+            banner.generate_banner()
+        return run_action(action, args)
+    except ToolkitError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt as exc:
+        print(str(exc) or "Interrupted", file=sys.stderr)
+        return 130
 
-    if queries.import_custom_icons(custom_icons):
-        print("Custom icons imported")
-    else:
-        sys.exit(1)
 
-# delete all custom queries
-if args.delete_all_queries:
-    queries.delete_all_saved_queries()
-    print("All custom queries deleted")
-
-# upload collection
-if args.upload_collection:
-    new_upload = utils.initialize_upload()
-    upload_status = utils.get_latest_upload_data()
-    upload_id = upload_status["id"]
-    utils.upload_file_process(upload_id, args.upload_collection)
-    utils.wait_for_upload_complete()
-
-# run analysis
-if args.run_analysis:
-    utils.run_analysis()
-    print("Analysis Lauched")
-
-# set all saved queries permissions to public
-if args.set_queries_public:
-    queries.set_queries_permissions(True, None)
-    print("All queries permissions set to public")
+if __name__ == "__main__":
+    raise SystemExit(main())

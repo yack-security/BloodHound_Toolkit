@@ -1,6 +1,7 @@
 .DS_Store
 data/neo4j-data
 data/postgres-data
+data/postgres-profiles
 data/temp
 data/queries
 .env
@@ -12,3 +13,4 @@ queries/queries.json
 bloodhound.config.json
 note.txt
 data_copie
+.ruff_cache
